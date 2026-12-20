@@ -244,7 +244,10 @@ class ZebraConnectionHelper(
                 reader!!.Config.stopTrigger = triggerInfo.StopTrigger
 
                 val s1SingulationControl = reader!!.Config.Antennas.getSingulationControl(1)
-                s1SingulationControl.session = SESSION.SESSION_S0
+                // S1: a tag that has been read stays quiet for a short while, so weaker
+                // tags get a chance to answer. S0 let the strong tags keep answering and
+                // drown out the weak ones, which missed random items in large counts.
+                s1SingulationControl.session = SESSION.SESSION_S1
                 s1SingulationControl.Action.inventoryState = INVENTORY_STATE.INVENTORY_STATE_A
                 s1SingulationControl.Action.slFlag = SL_FLAG.SL_ALL
                 reader!!.Config.Antennas.setSingulationControl(1, s1SingulationControl)
@@ -272,7 +275,7 @@ class ZebraConnectionHelper(
     private fun setSingulation(tagPopulation: Short?) {
         try {
             val s1_singulationControl = reader!!.Config.Antennas.getSingulationControl(1)
-            s1_singulationControl.session = SESSION.SESSION_S0
+            s1_singulationControl.session = SESSION.SESSION_S1
             s1_singulationControl.Action.inventoryState = INVENTORY_STATE.INVENTORY_STATE_A
             s1_singulationControl.Action.setPerformStateAwareSingulationAction(true)
             s1_singulationControl.Action.slFlag = SL_FLAG.SL_ALL

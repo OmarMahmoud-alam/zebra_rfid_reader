@@ -7,6 +7,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** Most tags the SDK hands back per getReadTags call. */
+private const val READ_BATCH = 100
+
 /**
  * Handles RFID events such as tag reads, status changes, and disconnections.
  *
@@ -28,20 +31,42 @@ class RfidEventHandler(
      * @param e The RFID read event.
      */
     override fun eventReadNotify(e: RfidReadEvents) {
-        val myTags: Array<TagData> = reader.Actions.getReadTags(100)
-        if (myTags != null) {
-            for (index in myTags.indices) {
-                if (myTags[index].isContainsLocationInfo) {
-                    TagLocationingResponse.setDistancePercent(myTags[index].LocationInfo.relativeDistance.toInt())
+        drainReadTags()
+    }
+
+    /**
+     * Sends every tag waiting in the SDK buffer to Flutter.
+     *
+     * getReadTags returns at most [READ_BATCH] tags per call and null when the buffer is
+     * empty, so keep reading until a short batch comes back. Reading only one batch per
+     * event left tags behind in large counts, and tags still buffered when the trigger
+     * was released were never delivered.
+     */
+    @Synchronized
+    private fun drainReadTags() {
+        while (true) {
+            val myTags: Array<TagData?>? = try {
+                reader.Actions.getReadTags(READ_BATCH)
+            } catch (e: Exception) {
+                Log.d(LOG_TAG, "getReadTags failed: ${e.message}")
+                null
+            }
+            if (myTags.isNullOrEmpty()) return
+
+            for (tag in myTags) {
+                if (tag == null) continue
+                if (tag.isContainsLocationInfo) {
+                    TagLocationingResponse.setDistancePercent(tag.LocationInfo.relativeDistance.toInt())
                     tagFindHandler.sendEvent(TagLocationingResponse.toJson())
-                }else{
+                } else {
                     val tagData = TagDataResponse(
-                        myTags[index].tagID,
+                        tag.tagID,
                         Date(System.currentTimeMillis()).toString()
                     )
                     readTagEvent.sendEvent(tagData.toJson())
                 }
             }
+            if (myTags.size < READ_BATCH) return
         }
     }
 
@@ -76,6 +101,11 @@ class RfidEventHandler(
 
         }
 
+        /// Inventory Stop Event: deliver the tags still in the buffer when reading stopped.
+        if (rfidStatusEvents.StatusEventData.statusEventType === STATUS_EVENT_TYPE.INVENTORY_STOP_EVENT) {
+            drainReadTags()
+        }
+
         /// Handheld Trigger Event
         if (rfidStatusEvents.StatusEventData.statusEventType === STATUS_EVENT_TYPE.HANDHELD_TRIGGER_EVENT) {
 
@@ -102,8 +132,6 @@ class RfidEventHandler(
 
             if (triggerMode == TriggerMode.INVENTORY_PERFORM) {
                 reader.Actions.Inventory.perform()
-                Thread.sleep(500);
-
 
             } else if (triggerMode == TriggerMode.TAG_LOCATIONING_PERFORM) {
                 val tagLocationing = TagLocationingResponse.getTag()
@@ -128,6 +156,7 @@ class RfidEventHandler(
 
             if (triggerMode == TriggerMode.INVENTORY_PERFORM) {
                 reader.Actions.Inventory.stop()
+                drainReadTags()
 
             } else if (triggerMode == TriggerMode.TAG_LOCATIONING_PERFORM) {
                 reader.Actions.TagLocationing.Stop()

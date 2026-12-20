@@ -23,8 +23,8 @@ class TagDataEventHandler : EventChannel.StreamHandler {
 
     fun sendEvent(json: String) {
         /// Send a message to the Flutter app
-        if (eventSink != null) {
-            uiThreadHandler.post { eventSink!!.success(json) }
-        }
+        /// Read the sink on the main thread, where onListen/onCancel also run: it can be
+        /// cleared between posting and running, and `!!` then crashed the app.
+        uiThreadHandler.post { eventSink?.success(json) }
     }
 }
