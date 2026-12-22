@@ -16,6 +16,7 @@ object ReaderResponse {
     private var name: String? = null
     private var batteryLevel: String? = null
     private var antennaRange: IntArray? = null
+    private var configErrors: List<String> = emptyList()
 
     /**
      * Update the reader connection status
@@ -77,10 +78,20 @@ object ReaderResponse {
     fun setAntennaRange(antennaRange: IntArray?) {
         this.antennaRange = antennaRange
     }
+
+    /**
+     * Update the settings the reader rejected while connecting
+     *
+     * @param configErrors
+     */
+    fun setConfigErrors(configErrors: List<String>) {
+        this.configErrors = configErrors
+    }
+
     /**
      *  Return the existing singleton object itself
      */
     fun toJson(): String {
-        return Gson().toJson(BordaReaderDevice(connectionStatus, name, batteryLevel, antennaRange))
+        return Gson().toJson(BordaReaderDevice(connectionStatus, name, batteryLevel, antennaRange, configErrors))
     }
 }

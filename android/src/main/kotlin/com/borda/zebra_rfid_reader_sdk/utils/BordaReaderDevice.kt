@@ -18,11 +18,14 @@ class BordaReaderDevice {
     private var batteryLevel: String? = null
     @SerializedName("antennaRange")
     private var antennaRange: IntArray? = null
+    @SerializedName("configErrors")
+    private var configErrors: List<String> = emptyList()
 
-    constructor(connectionStatus: ConnectionStatus, name: String?, batteryLevel: String?, antennaRange: IntArray?) {
+    constructor(connectionStatus: ConnectionStatus, name: String?, batteryLevel: String?, antennaRange: IntArray?, configErrors: List<String> = emptyList()) {
         this.connectionStatus = connectionStatus
         this.name = name
         this.batteryLevel = batteryLevel
         this.antennaRange = antennaRange
+        this.configErrors = configErrors
     }
 }

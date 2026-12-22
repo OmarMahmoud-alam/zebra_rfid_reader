@@ -10,6 +10,9 @@ import com.zebra.rfid.api3.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
+/** Tags expected in front of the reader at one moment, not in the whole count. */
+private const val TAG_POPULATION: Short = 200
+
 
 /**
  * ZebraConnectionHelper is a helper class for connecting to a Zebra RFID reader via Bluetooth
@@ -212,22 +215,32 @@ class ZebraConnectionHelper(
         if (reader!!.isConnected) {
             Log.d(TAG, "ConfigureReader " + reader!!.hostName)
 
-            var antennaPower = 0
-
-            antennaPower = if (readerConfig["antennaPower"] == null) {
-                getMaxAntennaPower()
-            } else {
-                readerConfig["antennaPower"] as Int
-            }
-
-            var beeperVolume = readerConfig["beeperVolume"] as Int
-            var isDynamicPowerEnable = readerConfig["isDynamicPowerEnable"] as Boolean
+            val antennaPower = readerConfig["antennaPower"] as Int? ?: getMaxAntennaPower()
+            val beeperVolume = readerConfig["beeperVolume"] as Int
+            val isDynamicPowerEnable = readerConfig["isDynamicPowerEnable"] as Boolean
 
             val triggerInfo = TriggerInfo()
             triggerInfo.StartTrigger.triggerType = START_TRIGGER_TYPE.START_TRIGGER_TYPE_IMMEDIATE
             triggerInfo.StopTrigger.triggerType = STOP_TRIGGER_TYPE.STOP_TRIGGER_TYPE_IMMEDIATE
-            try {
 
+            // Each setting is applied on its own, so one the reader rejects doesn't
+            // skip the ones after it. The rejected ones are reported to Flutter.
+            val errors = mutableListOf<String>()
+            fun step(name: String, apply: () -> Unit) {
+                try {
+                    apply()
+                } catch (e: Exception) {
+                    val reason = when (e) {
+                        is OperationFailureException -> "${e.results} ${e.vendorMessage}"
+                        is InvalidUsageException -> "${e.info} ${e.vendorMessage}"
+                        else -> e.toString()
+                    }
+                    Log.e(LOG_TAG, "configureReader: $name failed -> $reason")
+                    errors.add(name)
+                }
+            }
+
+            step("events") {
                 rfidEventHandler = RfidEventHandler(reader!!, tagHandlerEvent, tagFindHandler, readTagEvent)
                 reader!!.Events.addEventsListener(rfidEventHandler)
                 reader!!.Events.setHandheldEvent(true)
@@ -239,54 +252,51 @@ class ZebraConnectionHelper(
                 reader!!.Events.setInventoryStopEvent(true)
                 reader!!.Events.setAttachTagDataWithReadEvent(false)
                 reader!!.Events.setInfoEvent(true)
+            }
+            step("trigger") {
                 reader!!.Config.setTriggerMode(ENUM_TRIGGER_MODE.RFID_MODE, true)
                 reader!!.Config.startTrigger = triggerInfo.StartTrigger
                 reader!!.Config.stopTrigger = triggerInfo.StopTrigger
-
-                val s1SingulationControl = reader!!.Config.Antennas.getSingulationControl(1)
-                // S1: a tag that has been read stays quiet for a short while, so weaker
-                // tags get a chance to answer. S0 let the strong tags keep answering and
-                // drown out the weak ones, which missed random items in large counts.
-                s1SingulationControl.session = SESSION.SESSION_S1
-                s1SingulationControl.Action.inventoryState = INVENTORY_STATE.INVENTORY_STATE_A
-                s1SingulationControl.Action.slFlag = SL_FLAG.SL_ALL
-                reader!!.Config.Antennas.setSingulationControl(1, s1SingulationControl)
-                reader!!.Actions.PreFilters.deleteAll()
-
-                setDynamicPower(isDynamicPowerEnable)
-                setBeeperVolumeConfig(beeperVolume)
-                setAntennaConfig(antennaPower)
-
-            } catch (e: InvalidUsageException) {
-                Log.d(LOG_TAG, "InvalidUsageException -> configureReader")
-                e.printStackTrace()
-            } catch (e: OperationFailureException) {
-                Log.d(LOG_TAG, "OperationFailureException -> configureReader")
-                e.printStackTrace()
             }
+            step("session") { if (!setSession()) errors.add("tagPopulation") }
+            step("filters") { reader!!.Actions.PreFilters.deleteAll() }
+            step("dynamicPower") { setDynamicPower(isDynamicPowerEnable) }
+            step("beeper") { setBeeperVolumeConfig(beeperVolume) }
+            step("antennaPower") { if (!setAntennaConfig(antennaPower)) errors.add("rfProfile") }
+            ReaderResponse.setConfigErrors(errors)
         }
     }
 
     /**
-     * Sets the singulation.
+     * Session S2: a tag that has been read stays quiet while the reader powers it, which
+     * leaves the air free for weak tags. S1 wakes it again after 0.5-5 s.
      *
-     * @param tagPopulation Tag population.
+     * AB_FLIP reads both groups in turn. With state A only, tags still quiet from a
+     * previous count (or from another reader) would be missing from a new one.
+     *
+     * The tag population goes to the reader in the same command, so when the reader
+     * rejects it, the session is applied again with the reader's own value.
+     *
+     * @return false when [TAG_POPULATION] was rejected.
      */
-    private fun setSingulation(tagPopulation: Short?) {
-        try {
-            val s1_singulationControl = reader!!.Config.Antennas.getSingulationControl(1)
-            s1_singulationControl.session = SESSION.SESSION_S1
-            s1_singulationControl.Action.inventoryState = INVENTORY_STATE.INVENTORY_STATE_A
-            s1_singulationControl.Action.setPerformStateAwareSingulationAction(true)
-            s1_singulationControl.Action.slFlag = SL_FLAG.SL_ALL
-
-            s1_singulationControl.tagPopulation = tagPopulation ?: 100
-            reader!!.Config.Antennas.setSingulationControl(1, s1_singulationControl)
-        } catch (e: InvalidUsageException) {
-            e.printStackTrace()
+    private fun setSession(): Boolean {
+        val control = reader!!.Config.Antennas.getSingulationControl(1)
+        val readerPopulation = control.tagPopulation
+        control.session = SESSION.SESSION_S2
+        control.Action.inventoryState = INVENTORY_STATE.INVENTORY_STATE_AB_FLIP
+        control.Action.slFlag = SL_FLAG.SL_ALL
+        control.tagPopulation = TAG_POPULATION
+        val accepted = try {
+            reader!!.Config.Antennas.setSingulationControl(1, control)
+            true
         } catch (e: OperationFailureException) {
-            e.printStackTrace()
+            Log.e(LOG_TAG, "Tag population $TAG_POPULATION rejected: ${e.results} ${e.vendorMessage}")
+            control.tagPopulation = readerPopulation
+            reader!!.Config.Antennas.setSingulationControl(1, control)
+            false
         }
+        Log.d(LOG_TAG, "Session S2 AB_FLIP set, tag population ${control.tagPopulation} (was $readerPopulation)")
+        return accepted
     }
 
     /**
@@ -340,17 +350,64 @@ class ZebraConnectionHelper(
     }
 
     /**
-     * Sets the antenna configuration.
+     * Sets the transmit power and the RF profile.
+     *
+     * Both go to the reader in one command, so a rejected profile would lose the power
+     * too: the next profile is tried, and profile 0 last.
      *
      * @param transmitPowerIndex Transmit power index.
+     * @return false when the reader has Miller profiles but rejected all of them.
      */
-    fun setAntennaConfig(transmitPowerIndex: Int) {
-        val antennaRfConfig = reader!!.Config.Antennas.getAntennaRfConfig(1)
-        antennaRfConfig.setrfModeTableIndex(0)
-        antennaRfConfig.tari = 0
-        antennaRfConfig.transmitPowerIndex = transmitPowerIndex
-        reader!!.Config.Antennas.setAntennaRfConfig(1, antennaRfConfig)
+    fun setAntennaConfig(transmitPowerIndex: Int): Boolean {
+        val config = reader!!.Config.Antennas.getAntennaRfConfig(1)
+        // The SDK rejects the whole command when the index is above the reader's maximum.
+        config.transmitPowerIndex = transmitPowerIndex.coerceIn(0, getMaxAntennaPower())
+
+        val profiles = millerProfiles()
+        val applied = profiles.firstOrNull { profile ->
+            config.setrfModeTableIndex(profile.modeIdentifer.toLong())
+            config.tari = profile.minTariValue.toLong()
+            try {
+                reader!!.Config.Antennas.setAntennaRfConfig(1, config)
+                true
+            } catch (e: OperationFailureException) {
+                Log.e(LOG_TAG, "RF profile ${profile.modeIdentifer} rejected: ${e.results} ${e.vendorMessage}")
+                false
+            }
+        }
+        if (applied == null) {
+            config.setrfModeTableIndex(0)
+            config.tari = 0
+            reader!!.Config.Antennas.setAntennaRfConfig(1, config)
+        }
+        Log.d(
+            LOG_TAG,
+            "RF profile ${applied?.modeIdentifer ?: 0} (${applied?.let { millerName(it) } ?: "default"}), " +
+                "power index ${config.transmitPowerIndex} of ${getMaxAntennaPower()}"
+        )
         setAntennaRange()
+        return applied != null || profiles.isEmpty()
+    }
+
+    /**
+     * The reader's Miller profiles, best first: Miller 4, then 8, then 2, and the slowest
+     * data rate first within each. Miller repeats each bit, so the weak answer of a tag
+     * lying against gold survives noise that breaks the faster FM0.
+     */
+    private fun millerProfiles(): List<RFModeTableEntry> {
+        // Throws when the reader reported no profiles at all.
+        val table = runCatching { reader!!.ReaderCapabilities.RFModes.getRFModeTableInfo(0) }
+            .getOrNull() ?: return emptyList()
+        val entries = (0 until table.length()).mapNotNull { table.getRFModeTableEntryInfo(it) }
+        return listOf(MODULATION.MV_4, MODULATION.MV_8, MODULATION.MV_2).flatMap { modulation ->
+            entries.filter { it.modulation == modulation }.sortedBy { it.bdrValue }
+        }
+    }
+
+    private fun millerName(profile: RFModeTableEntry): String = when (profile.modulation) {
+        MODULATION.MV_4 -> "Miller 4"
+        MODULATION.MV_8 -> "Miller 8"
+        else -> "Miller 2"
     }
 
     /**
@@ -365,10 +422,9 @@ class ZebraConnectionHelper(
         tagHandlerEvent.sendEvent(ReaderResponse.toJson())
     }
 
-    private fun getMaxAntennaPower(): Int {
-        var transmitPowerLevelValues = reader!!.ReaderCapabilities.transmitPowerLevelValues
-        return transmitPowerLevelValues.last() - transmitPowerLevelValues.first()
-    }
+    /** Index of the reader's highest supported power. */
+    private fun getMaxAntennaPower(): Int =
+        reader!!.ReaderCapabilities.transmitPowerLevelValues.lastIndex
 
     /**
      * Sets the dynamic power optimization.
